@@ -1,0 +1,15 @@
+<root>
+<Table>
+	<!-- Example 3a: a conflict. This mod and example_03b both set the
+	     Rim Jobs purchase price, to different values. The loader can't
+	     use both, so the mod whose file name sorts first wins
+	     (example_03a... before example_03b...) and
+	     PackfileLoader.log reports a CONFLICT naming both mods. -->
+	<Shop_Names>
+		<Name>Rim_Jobs</Name>
+		<Ownership>
+			<Cost>2500</Cost>
+			</Ownership>
+		</Shop_Names>
+	</Table>
+</root>

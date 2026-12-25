@@ -1,0 +1,15 @@
+<root>
+<Table>
+	<!-- Example 1: change one value.
+	     Only the entry being changed is listed, and inside it only <Name>
+	     (which says WHICH shop) and the one field that changes. Every
+	     other shop, and every other field of this one (Income, Discount,
+	     map icon...), keeps the game's value. -->
+	<Shop_Names>
+		<Name>Friendly_Fire</Name>
+		<Ownership>
+			<Cost>1000</Cost>
+			</Ownership>
+		</Shop_Names>
+	</Table>
+</root>

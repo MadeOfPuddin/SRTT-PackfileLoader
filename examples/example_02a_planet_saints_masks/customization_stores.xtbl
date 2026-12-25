@@ -1,0 +1,22 @@
+<root>
+<Table>
+	<!-- Example 2a: add items to a list.
+	     Lists only what this mod adds to the Planet Saints clothing stores
+	     (two masks normally sold at Let's Pretend). The 222 normal
+	     items stay. Install together with example_02b, which adds an item
+	     to the same store: both mods' items end up in it. -->
+	<Store>
+		<Name>Planet_Saints</Name>
+		<Items>
+			<Store_Item>
+				<Item>wrestle mask male</Item>
+				<Variants></Variants>
+				</Store_Item>
+			<Store_Item>
+				<Item>wrestle mask female</Item>
+				<Variants></Variants>
+				</Store_Item>
+			</Items>
+		</Store>
+	</Table>
+</root>

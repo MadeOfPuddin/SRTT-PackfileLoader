@@ -1,0 +1,13 @@
+<root>
+<Table>
+	<!-- Example 3b: conflicts with example_03a (same field, different
+	     value) and loses, because its file name sorts later. Rename it to
+	     sort first (e.g. "aaa_...") and it wins instead. -->
+	<Shop_Names>
+		<Name>Rim_Jobs</Name>
+		<Ownership>
+			<Cost>7500</Cost>
+			</Ownership>
+		</Shop_Names>
+	</Table>
+</root>

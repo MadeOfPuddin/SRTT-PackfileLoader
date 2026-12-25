@@ -1,0 +1,334 @@
+"""Checks of the loader with and without the SRTT Limit Adjuster. Run `build.bat selftest` first.
+
+    python tests/run_boot_tests.py <game dir> <scratch dir> <LimitAdjuster.asi> [mods folder] [older LimitAdjuster.asi]
+
+Each run loads the built plugin into a suspended copy of the real game exe (selftest boot-check; the game itself never
+starts), with small made-up mods or, when given, a real mods folder, and checks the patched limits and the log. Without
+the adjuster only the packfile count may change, and the mods must fit into what the game leaves free.
+"""
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(ROOT, 'build')
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import vpp_tool  # noqa: E402
+
+VANILLA = dict(files=0x8000, packs=27, pool=0xB8000, gpu=0xC20000, gpu2=0xC20000)
+GAME = None
+MOUNTED_FOR_GOOD = '''voices startup shaders misc_tables misc interface_startup decals effects items vehicles_preload vehicles
+sound_turbo skybox interface cutscene_sounds customize_item cutscenes customize_player cutscene_tables sounds_common
+characters sounds patch_uncompressed patch_compressed'''.split()
+
+
+def pool_bytes(path):
+    """what a mounted packfile takes of the packfile pool: directory and names, each 16-byte aligned"""
+    with open(path, 'rb') as f:
+        head = f.read(0x170)
+    directory, names = struct.unpack_from('<2I', head, 0x15C)
+    return ((directory + 15) & ~15) + ((names + 15) & ~15)
+
+
+def game_packs(game):
+    cache = os.path.join(game, 'packfiles', 'pc', 'cache')
+    return [os.path.join(cache, f) for f in os.listdir(cache)
+            if f.lower().endswith('.vpp_pc') and (f[:-7].lower() in MOUNTED_FOR_GOOD or f.lower().startswith('dlc'))]
+
+
+def table(n, tag='Thing'):
+    rows = ''.join(f'<{tag}><Name>row_{i}</Name></{tag}>' for i in range(n))
+    return f'<root><Table>{rows}</Table></root>'.encode()
+
+
+def small_mods(mods):
+    """a changed price, a loose folder, texts, a small interface peg, a physics file and an animation"""
+    shutil.copyfile(os.path.join(ROOT, 'examples', 'example_03a_rim_jobs_cheap', 'shop_names.xtbl'), os.path.join(mods, 'tmp'))
+    price = open(os.path.join(mods, 'tmp'), 'rb').read()
+    os.remove(os.path.join(mods, 'tmp'))
+    vpp_tool.write_pack(os.path.join(mods, 'a_price.vpp_pc'), [('shop_names.xtbl', price)])
+    os.makedirs(os.path.join(mods, 'b_folder'))
+    with open(os.path.join(mods, 'b_folder', 'new_table.xtbl'), 'wb') as f:
+        f.write(table(3))
+    vpp_tool.write_pack(os.path.join(mods, 'c_peg.vpp_pc'), [('ui_bms_test.cpeg_pc', b'x' * 64), ('ui_bms_test.gpeg_pc', b'x' * 0x10000)])
+    vpp_tool.write_pack(os.path.join(mods, 'd_hair.vpp_pc'), [('test_hair.sim_pc', b'x' * 64), ('test.anim_pc', b'x' * 64)])
+
+
+def files(mods):
+    """animations: one in two mods (the first wins), one without an anim_files entry, one that isn't an SR3 animation;
+    cloth physics: one in two mods, one that isn't an SR3 file, two more"""
+    def anim(mark):
+        return (b'ANIM\x0E' + b'\0' * 0x3B + mark).ljust(0x200, b'\0')
+    def sim(mark):
+        return b'\2'.ljust(0x1F0, b'\0') + mark.ljust(0x10, b'\0')
+    vpp_tool.write_pack(os.path.join(mods, 'a_files.vpp_pc'), [('srtt_test_anim.anim_pc', anim(b'A')), ('srtt_no_entry.anim_pc', anim(b'N')),
+                                                              ('srtt_test_sim.sim_pc', sim(b'A'))])
+    vpp_tool.write_pack(os.path.join(mods, 'b_files.vpp_pc'), [('SRTT_test_anim.anim_pc', anim(b'B')), ('srtt_bad.anim_pc', b'x' * 0x200),
+                                                              ('SRTT_test_sim.sim_pc', sim(b'B')), ('srtt_bad.sim_pc', b'x' * 0x200)])
+    vpp_tool.write_pack(os.path.join(mods, 'c_files.vpp_pc'), [('srtt_sim_2.sim_pc', sim(b'2')), ('srtt_sim_3.sim_pc', sim(b'3'))])
+
+
+def with_files(check, sims):
+    def both(info, game):
+        bad, out = check(info, game), open(os.path.join(info['dir'], 'boot_files.txt')).read()
+        if not re.fullmatch(r'record \d+ size 512 mark A\nagain same\nsim mark A\n', out):
+            bad.append('files: ' + out.strip())
+        log = open(os.path.join(info['dir'], 'PackfileLoader.log'), errors='replace').read()
+        if log.count('mod anims: 1 loaded, 1 already loaded, 1 without an anim_files entry, 1 failed') != 1:
+            bad.append('animation count missing or wrong in the log')
+        if log.count(sims) != 1:
+            bad.append('cloth physics count missing or wrong in the log')
+        return bad
+    return both
+
+
+def many_files(mods):
+    """six packs of 600 files: about 30 KB of names and directory each, so three fit; a tiny one after them still does"""
+    for p in 'abcdef':
+        vpp_tool.write_pack(os.path.join(mods, f'{p}_many.vpp_pc'), [(f'{p}_some_mod_file_name_{i:04}.dat', b'x') for i in range(600)])
+    vpp_tool.write_pack(os.path.join(mods, 'g_tiny.vpp_pc'), [('tiny.dat', b'x')])
+
+
+def many_tables(mods):
+    """every table is merged, so the merged packfile lists all of them again: one pack fits, not three"""
+    for p in 'abc':
+        vpp_tool.write_pack(os.path.join(mods, f'{p}_tables.vpp_pc'), [(f'{p}_some_mod_table_name_{i:04}.xtbl', table(1)) for i in range(550)])
+
+
+def count_mods(n):
+    """n small packfiles, every one with its own file and all with one table to merge"""
+    def make(mods):
+        for i in range(n):
+            vpp_tool.write_pack(os.path.join(mods, 'm%04d.vpp_pc' % i),
+                                [('only_%04d.txt' % i, b'x'), ('count_test.xtbl', table(1, 'Mod').replace(b'row_0', b'mod_%04d' % i))])
+    return make
+
+
+def most_mods(check, found, skipped):
+    """the loader's maximum: that many mods are taken, the rest is skipped by name, and all tables are merged"""
+    def both(info, game):
+        bad, log = check(info, game), info['log']
+        if len(info['found']) != found:
+            bad.append('%d mods taken, expected %d' % (len(info['found']), found))
+        out = re.findall(r'^  SKIPPED (\S+): more than', log, re.M)
+        if out != skipped:
+            bad.append('skipped: %s' % out)
+        rows = dict(vpp_tool.read_pack(info['merged'])[1]).get('count_test.xtbl', b'').count(b'mod_') if info['merged'] else 0
+        if rows != found:
+            bad.append('%d of %d merged entries' % (rows, found))
+        return bad
+    return both
+
+
+def texts_and_full(mods):
+    """the second pack fills the pool to the last bytes, so the merged text files of the first have no room: only the
+    merge shows it, and the choice is made again"""
+    vpp_tool.write_pack(os.path.join(mods, 'a_text.vpp_pc'), [('a.strings.txt', b'A_NEW_TEXT = Hello\n')])
+    use = sum(sum(struct.unpack_from('<2I', open(p, 'rb').read(0x170), 0x15C)) + 0x20 for p in game_packs(GAME))
+    free = VANILLA['pool'] - use - 0x10 - 0x20                          # as the loader counts; - the second round's reserve
+    free -= pool_bytes(os.path.join(mods, 'a_text.vpp_pc')) + 0x20 + 0x20 + 60
+    vpp_tool.write_pack(os.path.join(mods, 'b_full.vpp_pc'), [(f'some_file_{i:04}.dat', b'x') for i in range(free // (24 + 19))])
+
+
+def big_textures(mods):
+    vpp_tool.write_pack(os.path.join(mods, 'a_big.vpp_pc'), [('ui_bms_big.cpeg_pc', b'x' * 64), ('ui_bms_big.gpeg_pc', b'x' * 0x100000),
+                                                            ('big_only.xtbl', table(2))])
+    vpp_tool.write_pack(os.path.join(mods, 'b_small.vpp_pc'), [('ui_bms_small.cpeg_pc', b'x' * 64), ('ui_bms_small.gpeg_pc', b'x' * 0x20000)])
+    vpp_tool.write_pack(os.path.join(mods, 'c_over.vpp_pc'), [('ui_bms_over.cpeg_pc', b'x' * 64), ('ui_bms_over.gpeg_pc', b'x' * 0x40000)])
+
+
+def junction(link, target):
+    subprocess.check_call(['cmd', '/c', 'mklink', '/J', link, target], stdout=subprocess.DEVNULL)
+
+
+
+def packed(mods):
+    """a condensed pack, and a compressed one with files the game reads whole, files it can't read, and a tiny bank"""
+    plain = os.path.join(mods, 'a_condensed.vpp_pc')
+    vpp_tool.write_pack(plain, [('whole.txt', b'x' * 100)])
+    with open(plain, 'r+b') as f:
+        f.seek(0x14C)
+        f.write(struct.pack('<I', 2))
+    path = os.path.join(mods, 'b_compressed.vpp_pc')
+    inner = [('some_text.txt', b'x' * 5000), ('srtt_test_new.str2_pc', b'x' * 5000), ('srtt_test_media.mbnk_pc', b'x' * 5000),
+             ('srtt_test_tiny.mbnk_pc', b'x' * 100)]
+    vpp_tool.write_pack(path, [(n, zlib.compress(d)) for n, d in inner])
+    with open(path, 'r+b') as f:
+        f.seek(0x14C)
+        f.write(struct.pack('<I', 1))
+        for i, (_, d) in enumerate(inner):
+            f.seek(0x800 + i * 24 + 12)
+            f.write(struct.pack('<2I', len(d), len(zlib.compress(d))))
+    vpp_tool.write_pack(os.path.join(mods, 'c_plain.vpp_pc'), [('srtt_test_plain.mbnk_pc', b'x' * 5000)])
+
+
+def with_warnings(check):
+    def both(info, game):
+        bad = check(info, game)
+        found = re.findall(r'^  WARNING: (\S+) is a (\w+) packfile', info['log'], re.M)
+        if found != [('a_condensed.vpp_pc', 'condensed'), ('b_compressed.vpp_pc', 'compressed')]:
+            bad.append('warnings about packed mods: %s' % found)
+        if not re.search(r"these 2 of its files.*\n    srtt_test_media\.mbnk_pc\n    srtt_test_new\.str2_pc\n(?!    )", info['log']):
+            bad.append('the files the game can\'t read are not listed')
+        return bad
+    return both
+
+
+def in_folders(check, *plugin_dirs):
+    """the plugins run from scripts / plugins: everything the loader writes still goes to the game folder"""
+    def both(info, game):
+        bad = check(info, game)
+        for d in filter(None, plugin_dirs):
+            extra = [f for f in os.listdir(os.path.join(info['dir'], d)) if not f.startswith('LimitAdjuster.') and f != 'PackfileLoader.asi']
+            if extra:
+                bad.append(f'unexpected files in {d}: {extra}')
+        return bad
+    return both
+
+
+def run(game, scratch, name, mods, adjuster, check, loader_dir='', adjuster_dir=''):
+    d = os.path.abspath(os.path.join(scratch, 'boot_' + name))
+    links = [os.path.join(d, n) for n in ('packfiles', 'mods')]
+    if os.path.exists(d):
+        for l in links:
+            if os.path.isjunction(l):
+                os.rmdir(l)                      # the junction only
+        shutil.rmtree(d)
+    os.makedirs(d)
+    for p in filter(None, {loader_dir, adjuster_dir}):
+        os.makedirs(os.path.join(d, p))
+    junction(links[0], os.path.join(game, 'packfiles'))
+    if isinstance(mods, str):
+        junction(links[1], os.path.abspath(mods))
+    else:
+        os.makedirs(links[1])
+        mods(links[1])
+    shutil.copyfile(os.path.join(BUILD, 'PackfileLoader.asi'), os.path.join(d, loader_dir, 'PackfileLoader.asi'))
+    if adjuster:
+        shutil.copyfile(adjuster, os.path.join(d, adjuster_dir, 'LimitAdjuster.asi'))
+    plugins = [os.path.join(loader_dir, 'PackfileLoader.asi')]
+    if mods is files:
+        shutil.copyfile(os.path.join(BUILD, 'boot_files.dll'), os.path.join(d, 'boot_files.dll'))
+        plugins.append('boot_files.dll')
+    try:
+        r = subprocess.run([os.path.join(BUILD, 'selftest.exe'), 'boot-check', game, d] + plugins, capture_output=True, text=True)
+        log = open(os.path.join(d, 'PackfileLoader.log'), errors='replace').read()
+        now = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', r.stdout)}
+        bad = [] if r.returncode == 0 else ['exit code %d: %s' % (r.returncode, r.stdout)]
+        found = re.findall(r'^  found (\S+) ', log, re.M)
+        # the choice of the last round counts: a pack is out if it was named after the last "chosen and merged again"
+        left_out = list(dict.fromkeys(re.findall(r'^  LEFT OUT (\S+): ', log[log.rfind('chosen and merged again') + 1:], re.M)))
+        merged = os.path.join(d, 'mods_cache', 'patch_mods.vpp_pc')
+        info = dict(log=log, now=now, found=found, out=left_out, mounted=[f for f in found if f not in left_out],
+                    merged=merged if 'merged table(s) to' in log else None, dir=d)
+        if not now.get('mount_hook') or not now.get('soundboot_hook'):
+            bad.append('hooks missing')
+        bad += check(info, game)
+        # the second start: nothing has changed, so the merge isn't done again, and the game must end up the same
+        first_log, first_out = log, r.stdout
+        r = subprocess.run([os.path.join(BUILD, 'selftest.exe'), 'boot-check', game, d] + plugins, capture_output=True, text=True)
+        log = open(os.path.join(d, 'PackfileLoader.log'), errors='replace').read()
+        if found and 'nothing has changed since' not in log:
+            bad.append('second start: merged again')
+        if r.stdout != first_out:
+            bad.append('second start: other limits or hooks: %s / %s' % (first_out.strip(), r.stdout.strip()))
+        again = dict(info, log=log, now={k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', r.stdout)})
+        bad += ['second start: ' + x for x in check(again, game)]
+        calls = [[l for l in t.splitlines() if '-> adjuster capacity' in l or 'interface' in l] for t in (first_log, log)]
+        if calls[0] != calls[1]:
+            bad.append('second start: other numbers for the adjuster')
+        return name, bad, '%d mods found, %d left out, packfile count %s%s' % (
+            len(found), len(left_out), now.get('packs'), ', merged again' if 'merged again' in log else '')
+    finally:
+        for l in links:
+            if os.path.isjunction(l):
+                os.rmdir(l)
+
+
+def with_adjuster(info, game):
+    now, bad = info['now'], []
+    n = len(info['found']) + bool(info['merged'])
+    if now['packs'] != VANILLA['packs'] + n:
+        bad.append('packfile count %d for %d packfiles: raised twice or not at all' % (now['packs'], n))
+    if now['files'] <= VANILLA['files'] or now['pool'] <= VANILLA['pool'] or info['out'] or 'NOT FOUND' in info['log']:
+        bad.append('the adjuster did not make the room: %s' % now)
+    return bad
+
+
+def alone(expect_out=None, again=False):
+    def check(info, game):
+        now, log, bad = info['now'], info['log'], []
+        n = len(info['mounted']) + bool(info['merged'])
+        if now['packs'] != VANILLA['packs'] + n:
+            bad.append('packfile count %d for %d packfiles' % (now['packs'], n))
+        for k in ('files', 'pool', 'gpu', 'gpu2'):
+            if now[k] != VANILLA[k]:
+                bad.append('%s changed to %d' % (k, now[k]))
+        if 'LIMIT ADJUSTER NOT FOUND' not in log:
+            bad.append('no line about the missing adjuster')
+        if len(info['found']) < 5 and ('(.sim_pc)' in log or '(.anim_pc)' in log):
+            bad.append('a warning about a few physics files or animations, which load without the adjuster')
+        if expect_out is not None and info['out'] != expect_out:
+            bad.append('left out: %s, expected %s' % (info['out'], expect_out))
+        if again != ('merged again' in log):
+            bad.append('second round: %s' % (not again))
+        # own count of the pool: the game's packs, the mods and the merged pack must fit
+        use = sum(map(pool_bytes, game_packs(game)))
+        for m in info['mounted']:
+            p = os.path.join(info['dir'], 'mods', m)
+            use += pool_bytes(p if os.path.isfile(p) else os.path.join(info['dir'], 'mods_cache', m))
+        if info['merged']:
+            use += pool_bytes(info['merged'])
+        if use + 0x10 > VANILLA['pool']:
+            bad.append('packfile pool over: %d of %d' % (use, VANILLA['pool']))
+        # nothing of a pack that was left out may be in the merged packfile
+        if info['merged'] and 'a_big.vpp_pc' in info['out'] and any(n == 'big_only.xtbl' for n, _ in vpp_tool.read_pack(info['merged'])[1]):
+            bad.append('the merged packfile has files of a pack that was left out')
+        return bad
+    return check
+
+
+def main():
+    if not 4 <= len(sys.argv) <= 6:
+        raise SystemExit(__doc__)
+    global GAME
+    GAME = game = os.path.abspath(sys.argv[1])
+    scratch, adjuster = (os.path.abspath(p) for p in sys.argv[2:4])
+    jobs = [('adjuster_small', small_mods, adjuster, with_adjuster),
+            ('adjuster_many', many_files, adjuster, with_adjuster),
+            ('alone_small', small_mods, None, alone([])),
+            ('alone_many', many_files, None, alone(['d_many.vpp_pc', 'e_many.vpp_pc', 'f_many.vpp_pc'])),
+            ('alone_tables', many_tables, None, alone(['b_tables.vpp_pc', 'c_tables.vpp_pc'])),
+            ('alone_again', texts_and_full, None, alone(['b_full.vpp_pc'], again=True)),
+            ('adjuster_512', count_mods(512), adjuster, most_mods(with_adjuster, 512, [])),
+            ('alone_514', count_mods(514), None, most_mods(alone([]), 512, ['m0512.vpp_pc', 'm0513.vpp_pc'])),
+            ('adjuster_files', files, adjuster, with_files(with_adjuster, 'mod sims: 3 registered, 1 already existing, 1 failed, 0 without room')),
+            ('alone_files', files, None, with_files(alone([]), 'mod sims: 2 registered, 1 already existing, 1 failed, 1 without room; registry 384/384')),
+            ('adjuster_packed', packed, adjuster, with_warnings(with_adjuster)),
+            ('alone_packed', packed, None, with_warnings(alone([]))),
+            ('alone_textures', big_textures, None, alone(['a_big.vpp_pc', 'c_over.vpp_pc'])),
+            ('scripts_both', small_mods, adjuster, in_folders(with_adjuster, 'scripts'), 'scripts', 'scripts'),
+            ('scripts_loader', small_mods, adjuster, in_folders(with_adjuster, 'scripts'), 'scripts', ''),
+            ('scripts_adjuster', small_mods, adjuster, in_folders(with_adjuster, 'scripts'), '', 'scripts'),
+            ('plugins_both', small_mods, adjuster, in_folders(with_adjuster, 'plugins'), 'plugins', 'plugins'),
+            ('scripts_alone', small_mods, None, in_folders(alone([]), 'scripts'), 'scripts', '')]
+    if len(sys.argv) > 4:
+        jobs = [('alone_real', sys.argv[4], None, alone()), ('adjuster_real', sys.argv[4], adjuster, with_adjuster)] + jobs
+    if len(sys.argv) > 5:
+        jobs.append(('old_adjuster', small_mods, os.path.abspath(sys.argv[5]), alone([])))
+    with ThreadPoolExecutor(4) as ex:
+        results = list(ex.map(lambda j: run(game, scratch, *j), jobs))
+    for name, bad, text in results:
+        print(f'{"FAILED" if bad else "ok    "} {name}: {text}')
+        for b in bad:
+            print('       ', b)
+    return int(any(bad for _, bad, _ in results))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,18 @@
+<root>
+<Table>
+	<!-- Example 4: remove something.
+	     Leaving an item out never deletes it, so this mod lists the item
+	     it wants gone with a bare "remove" on it, plus just enough to say
+	     WHICH item: for store items that's <Item>. The cowboy hat is no
+	     longer sold at Planet Saints; its other items stay. Works together
+	     with examples 2a/2b (their additions are kept). -->
+	<Store>
+		<Name>Planet_Saints</Name>
+		<Items>
+			<Store_Item remove>
+				<Item>cowboyhat</Item>
+				</Store_Item>
+			</Items>
+		</Store>
+	</Table>
+</root>

@@ -1,0 +1,16 @@
+<root>
+<Table>
+	<!-- Example 2b: a second mod adding to the same list as example_02a
+	     (laced boots normally sold at Nobody Loves Me). With both
+	     installed, Planet Saints sells 222 + 2 + 1 = 225 items. -->
+	<Store>
+		<Name>Planet_Saints</Name>
+		<Items>
+			<Store_Item>
+				<Item>cf_nlmb_foot_f_lacedboots</Item>
+				<Variants></Variants>
+				</Store_Item>
+			</Items>
+		</Store>
+	</Table>
+</root>
