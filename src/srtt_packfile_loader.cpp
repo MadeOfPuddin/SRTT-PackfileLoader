@@ -2187,7 +2187,7 @@ static void ListPackages(Report* log)
         s.from = "the loader's";
         g_SyncStr2[n] = s;
     }
-    // Loose ones no mod ships: old mods come with sizes that don't fit their own packages (the Super Ethical Patch's
+    // Loose ones no mod ships: old mods come with sizes that don't fit their own packages (seen with a
     // main_menu_top.str2_pc: the game waits forever for the rest of a file in FUN_00de5720 while it starts)
     for (auto& f : g_LooseGame)
         if (EndsWithI(f.first, ".str2_pc") && !g_SyncStr2.count(f.first)) ListLoosePackage(f.first, log);
