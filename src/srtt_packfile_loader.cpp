@@ -172,7 +172,7 @@ static const FindPermanentFn FindPermanentPackfile = (FindPermanentFn)0x00ddea40
 typedef void (__cdecl* AddPriorityFn)(DWORD packfile, int list);
 static const AddPriorityFn AddPriorityPackfile = (AddPriorityFn)0x00ddfad0;
 
-#define LOADER_VERSION "1.0.0"
+#define LOADER_VERSION "1.0.1"
 static const DWORD VPP_MAGIC = 0x51890ACE;
 // The game's packfile list is allocated at boot (0x17C + 8 bytes each, FUN_00ddf180) and only as long as the
 // mods found need. A mounted packfile keeps no file open, so this is just the size of the arrays below.
@@ -219,6 +219,7 @@ static const DWORD ADDR_LOAD_INTERFACE_PEG = 0x005d6080;
 static std::string g_MergedOutDir;  // offline tests: absolute; default <game>\mods_cache
 static safetyhook::MidHook g_ModPackfileHook;
 static safetyhook::MidHook g_SoundbootHook;
+static safetyhook::InlineHook g_DiskFileHook;                 // see InstallLooseHook
 static DWORD g_PriorityItems[MAX_MOD_PACKFILES + 1 + 8];
 
 static bool  g_ReadTrouble = false;  // a file couldn't be read that may be readable the next time: this merge isn't kept
@@ -372,9 +373,15 @@ static void Place(ModPackfile& mp)
 
 // ---- what is installed ------------------------------------------------------
 // Everything the merge depends on, found without opening a mod: names, sizes and times of the mod packfiles, of the
-// files in loose mod folders and mods\strings, and of the game's own packfiles; which files lie in update\ and which
-// .asm_pc in the game folder (both only matter for warnings); the adjuster, or without it the game's limits.
+// files in loose mod folders and mods\strings, and of the game's own packfiles; which game files lie loose in the game
+// folder and in update\ (g_LooseGame); the adjuster, or without it the game's limits.
 struct LooseFile { std::string path, shown; FileId id; };   // shown: relative to the game folder
+
+// Game files right in the game folder or in update\, the way mods were installed before this loader. The game looks on
+// disk before it looks in any packfile, so they override every mod. lower name -> path relative to the game folder.
+// The merged copy of a loose .asm_pc, or of a loose .str2_pc that a mod has too, has the loose one in it and is used
+// instead (MergeModAsm, MergeModStr2, InstallLooseHook); everything else stays as it is and only gets a warning.
+static std::map<std::string, std::string> g_LooseGame;
 
 // Entries for foo.asm_pc as text: foo.asm.xml in a mod (asm_xml.h), or foo.xml in mods\asm\. That folder is packed like
 // a loose mod folder, but only the .xml files right in it count, and it comes before all mods, like mods\strings.
@@ -647,8 +654,21 @@ static void ListSetup()
         game.Add(s.inputs.back());
     }
     s.game = game.Done();
-    for (auto& n : ListNames("update\\", "*", true)) s.inputs.push_back("update\\" + n + "\tthere");
-    for (auto& n : ListNames("", "*.asm_pc", true)) s.inputs.push_back(n + "\tthere");
+    g_LooseGame.clear();
+    for (std::string dir : {"update\\", ""})
+        for (const char* pattern : {"*_pc", "*.xtbl"})
+            for (auto& n : ListNames(dir, pattern))
+            {
+                std::string id = "there";                       // what is in them matters for these two only
+                if (EndsWithI(n, ".asm_pc") || EndsWithI(n, ".str2_pc"))
+                {
+                    FileId f;
+                    GetFileId(g_GameDir + dir + n, f);
+                    id = FileIdText(f);
+                }
+                s.inputs.push_back(dir + n + "\t" + id);
+                g_LooseGame.emplace(Lower(n), dir + n);
+            }
 }
 
 // ---- loose mod folders ----------------------------------------------------
@@ -1142,6 +1162,15 @@ struct Results
         auto i = index.find(lowerName);
         return i == index.end() ? nullptr : list[i->second].second;
     }
+    void Remove(const std::string& lowerName)
+    {
+        auto i = index.find(lowerName);
+        if (i == index.end()) return;
+        list.erase(list.begin() + i->second);
+        str2.erase(lowerName);
+        index.clear();
+        for (size_t k = 0; k < list.size(); k++) index.emplace(Lower(list[k].first), k);
+    }
     void Put(const std::string& name, const BlobPtr& b) // a name that is there already keeps its place and spelling
     {
         std::string l = Lower(name);
@@ -1184,25 +1213,12 @@ static bool EffectiveRead(const std::string& name, std::string& out)
     return p && p->ReadQuiet(i, out, err);
 }
 
-// U: the highest-priority mod's own copy, not merged
-static Hash AnswerTopMod(const std::string& lowerName)
-{
-    const OwnerList* list = g_In->Find(lowerName);
-    return list ? (*g_In->packs)[(*list)[0].first].HashAt((*list)[0].second) : Hash();
-}
-static bool ModRead(const std::string& name, std::string& out)
-{
-    std::string l = Lower(name), err;
-    if (g_Step) Note('U', l, AnswerTopMod(l));
-    const OwnerList* list = g_In->Find(l);
-    return list && (*g_In->packs)[(*list)[0].first].ReadQuiet((*list)[0].second, out, err);
-}
-
-// L: a loose strings file (path); Q: is there a file (relative to the game folder)
+// L: a loose strings file (path); Q: the loose copy of a game file (g_LooseGame)
 static Hash AnswerLoose(const std::string& path) { return HashOf(ReadWholeFile(path)); }
-static Hash AnswerExists(const std::string& name)
+static Hash AnswerLooseGame(const std::string& lowerName)
 {
-    return HashOf(GetFileAttributesA((g_GameDir + name).c_str()) != INVALID_FILE_ATTRIBUTES ? "yes" : "no");
+    auto f = g_LooseGame.find(lowerName);
+    return f == g_LooseGame.end() ? Hash() : AnswerLoose(g_GameDir + f->second);
 }
 
 static Hash AnswerContainers(const std::string& names);  // X: see BuildMergedAsms
@@ -1221,9 +1237,8 @@ static Hash Answer(char kind, const std::string& key)
     case 'N': return HashOf(InGame(key) ? "yes" : "no");
     case 'S': { BlobPtr b = g_Results.Find(key); return b ? b->hash : Hash(); }
     case 'V': return AnswerEffective(key);
-    case 'U': return AnswerTopMod(key);
     case 'L': return AnswerLoose(key);
-    case 'Q': return AnswerExists(key);
+    case 'Q': return AnswerLooseGame(key);
     case 'X': return AnswerContainers(key);
     case 'P': return AnswerPackage(key);
     }
@@ -1715,7 +1730,7 @@ static bool GameStr2Info(const std::string& name, Str2Info& info, std::string& e
 
 // A .str2_pc several mods ship (see str2_merge.h): unpacked, merged file by
 // file against the game's copy, repacked like the game's. A str2 only one mod
-// ships is left alone (that copy loads, as before).
+// ships is left alone (that copy loads, as before). A loose copy (g_LooseGame) takes part too, before all mods.
 static void MergeModStr2(const OwnerList& list, const std::string& name, Step& step, Report* log)
 {
     std::vector<InPack>& packs = *g_In->packs;
@@ -1731,6 +1746,16 @@ static void MergeModStr2(const OwnerList& list, const std::string& name, Step& s
             return;
         }
         sources.push_back({SourceLabel(list, k), &datas[k]});
+    }
+    auto looseFile = g_LooseGame.find(Lower(name));
+    std::string looseData;
+    Note('Q', Lower(name), AnswerLooseGame(Lower(name)));
+    if (looseFile != g_LooseGame.end())
+    {
+        looseData = ReadWholeFile(g_GameDir + looseFile->second);
+        topLabel = "the loose " + looseFile->second;
+        modNames = topLabel + ", " + modNames;
+        sources.insert(sources.begin(), {topLabel, &looseData});
     }
     std::string gameCopy, gameFrom, out;
     bool haveGame = ReadGameCopy(name, gameCopy, gameFrom), same = false;
@@ -1748,7 +1773,7 @@ static void MergeModStr2(const OwnerList& list, const std::string& name, Step& s
         return;
     }
     Print(log, "  merged %s from %s (against the game's copy from %s, %u -> %u bytes):\n", name.c_str(), modNames.c_str(),
-        haveGame ? gameFrom.c_str() : "nowhere -- new package", (unsigned)datas[0].size(), (unsigned)out.size());
+        haveGame ? gameFrom.c_str() : "nowhere -- new package", (unsigned)sources[0].data->size(), (unsigned)out.size());
     for (const std::string& line : report) Print(log, "%s\n", line.c_str());
     Give(step, name, std::move(out));
 }
@@ -2104,11 +2129,30 @@ static void BuildInjectedFiles(Report* log)
     if (!hosts.empty()) PrintOnce(log, "  injected files: %d package(s) changed, %u ms\n", nStr2, GetTickCount() - t0);
 }
 
-struct SyncStr2 { Str2Info info; std::string from; };
+struct SyncStr2 { Str2Info info; std::string from; bool loose = false; };   // loose: from g_LooseGame
 static std::map<std::string, SyncStr2> g_SyncStr2;  // lower str2 name -> the copy the game will load
 
 
-// Fills g_SyncStr2: every package mods ship, and those no mod ships but the loader rebuilt.
+// A package that also lies loose in the game folder: the game loads that one, unless there is a merged copy (it has the
+// loose one in it, see MergeAll). true = done (listed, or not readable)
+static bool ListLoosePackage(const std::string& lowerStr2, Report* log)
+{
+    auto f = g_LooseGame.find(lowerStr2);
+    if (f == g_LooseGame.end() || g_Results.Find(lowerStr2)) return false;
+    SyncStr2 s;
+    std::string err, data = ReadWholeFile(g_GameDir + f->second);
+    if (ParseStr2Info(data, s.info, err))
+    {
+        s.from = "the loose";
+        s.loose = true;
+        g_SyncStr2[lowerStr2] = s;
+    }
+    else
+        Print(log, "  note: the loose %s isn't a readable str2 (%s); asm sizes not synced for it\n", f->second.c_str(), err.c_str());
+    return true;
+}
+
+// Fills g_SyncStr2: every package mods ship, those no mod ships but the loader rebuilt, and the loose ones.
 static void ListPackages(Report* log)
 {
     g_SyncStr2.clear();
@@ -2116,7 +2160,7 @@ static void ListPackages(Report* log)
     {
         const auto& top = kv.second[0];
         const std::string& name = (*g_In->packs)[top.first].entries[top.second].name;
-        if (!EndsWithI(name, ".str2_pc")) continue;
+        if (!EndsWithI(name, ".str2_pc") || ListLoosePackage(kv.first, log)) continue;
         std::string err;
         SyncStr2 s;
         BlobPtr merged = g_Results.Find(kv.first);
@@ -2131,7 +2175,7 @@ static void ListPackages(Report* log)
     // str2s no mod ships but the loader rebuilt (BuildEmbeddedTables, BuildInjectedFiles, BuildCutsceneItems)
     for (auto& n : g_Results.str2)
     {
-        if (g_SyncStr2.count(n) || g_In->Find(n)) continue;
+        if (g_SyncStr2.count(n) || g_In->Find(n) || ListLoosePackage(n, log)) continue;
         SyncStr2 s;
         std::string err;
         BlobPtr b = g_Results.Find(n);
@@ -2143,6 +2187,10 @@ static void ListPackages(Report* log)
         s.from = "the loader's";
         g_SyncStr2[n] = s;
     }
+    // Loose ones no mod ships: old mods come with sizes that don't fit their own packages (the Super Ethical Patch's
+    // main_menu_top.str2_pc: the game waits forever for the rest of a file in FUN_00de5720 while it starts)
+    for (auto& f : g_LooseGame)
+        if (EndsWithI(f.first, ".str2_pc") && !g_SyncStr2.count(f.first)) ListLoosePackage(f.first, log);
 }
 
 // What a package holds, as the game will load it: the merged, the top mod's or the game's copy. null = there is none.
@@ -2643,6 +2691,10 @@ static void BuildCutsceneItems(Report* log)
 // from what the game would load anyway go into the merged packfile. A str2
 // the loader merged or rebuilt is synced from that
 // copy, and its containers are merged by primitive (asm_merge.h).
+// A loose copy in the game folder or update\ (g_LooseGame) is merged like a mod's, before all mods: it used to override
+// them. Without this the game would read the sizes there for a package a mod changed, and crash (a bigger one runs over
+// the end of the buffer list in FUN_00dabf90, read at 0x00dac040). A package that is loose itself beats every mod's
+// copy, so its container is the loose asm's or the game's, never a mod's.
 // X: all an asm step uses of g_SyncStr2, the merged str2s and g_CutsceneExtraPrims: what they say about the
 // containers of that asm (names: lower, one per line)
 static Hash AnswerContainers(const std::string& names)
@@ -2657,7 +2709,7 @@ static Hash AnswerContainers(const std::string& names)
         auto s = g_SyncStr2.find(s2);
         if (s == g_SyncStr2.end()) continue;
         h.Add(c);
-        h.Add(s->second.from);
+        h.Add(s->second.from);              // says too whether it is a loose one
         h.Add((uint32_t)s->second.info.base);
         h.Add((uint32_t)s->second.info.readSize);
         for (auto& f : s->second.info.sizes) { h.Add(f.first); h.Add((uint32_t)f.second); }
@@ -2703,8 +2755,23 @@ static void MergeModAsm(const std::string& name, Step& step, Report* log)
             return;
         }
     }
+    std::string looseData;
+    auto looseFile = g_LooseGame.find(Lower(name));
+    const bool loose = looseFile != g_LooseGame.end();
+    Note('Q', Lower(name), AnswerLooseGame(Lower(name)));
+    AsmFile looseAsm;
+    if (loose)
+    {
+        looseData = ReadWholeFile(g_GameDir + looseFile->second);
+        if (!ParseAsm(looseData, looseAsm, err))
+        {
+            Print(log, "  WARNING: the loose %s can't be read (%s). It overrides every packfile, so containers and sizes of mods are missing in the game\n",
+                looseFile->second.c_str(), err.c_str());
+            return;
+        }
+    }
     // What the game would load without this step.
-    const std::string& wouldLoad = own ? datas[0] : gameCopy;
+    const std::string& wouldLoad = loose ? looseData : own ? datas[0] : gameCopy;
 
     // XML entries of a mod come right after its .asm_pc, generated ones after all mods.
     std::vector<ExtraAsm> extra = ExtraAsms(name, log);
@@ -2715,6 +2782,7 @@ static void MergeModAsm(const std::string& name, Step& step, Report* log)
         sources.insert(sources.begin() + at, {e.label, &e.data});
         sourceMods.insert(sourceMods.begin() + at, e.mod);
     }
+    if (loose) sources.insert(sources.begin(), {"the loose " + looseFile->second, &looseData});
     if (sources.empty() && !haveGame) return;
     for (auto& s : sources) modNames += (modNames.empty() ? "" : ", ") + s.label;
 
@@ -2725,7 +2793,7 @@ static void MergeModAsm(const std::string& name, Step& step, Report* log)
     if (!ok)
     {
         Print(log, "  %s can't be merged (%s), using %s's copy\n", name.c_str(), err.c_str(),
-            own ? SourceLabel(*own, 0).c_str() : "the game");
+            loose ? "the game folder" : own ? SourceLabel(*own, 0).c_str() : "the game");
         // which merged str2s MergeAsm was told about isn't noted here, so the next start tries again
         step.failedRead = !sources.empty();
         return;
@@ -2733,12 +2801,22 @@ static void MergeModAsm(const std::string& name, Step& step, Report* log)
     std::string names;
     for (auto& c : a.containers) names += Lower(c.name) + "\n";
     Note('X', names, AnswerContainers(names));
+    AsmFile gameAsm;
+    if (haveGame) ParseAsm(gameCopy, gameAsm, err);
     for (auto& c : a.containers)
     {
         auto s = g_SyncStr2.find(ContainerStr2Name(c.name));
         if (s == g_SyncStr2.end()) continue;
+        if (s->second.loose)
+            for (const AsmFile* f : {&looseAsm, &gameAsm})
+            {
+                auto same = std::find_if(f->containers.begin(), f->containers.end(), [&](const AsmContainer& x) { return _stricmp(x.name.c_str(), c.name.c_str()) == 0; });
+                if (same == f->containers.end() || !std::equal(f->tables, f->tables + 3, a.tables)) continue;
+                c = *same;
+                break;
+            }
         auto ex = g_CutsceneExtraPrims.find(Lower(c.name)); // BuildCutsceneItems' appended files
-        if (ex != g_CutsceneExtraPrims.end())
+        if (ex != g_CutsceneExtraPrims.end() && !s->second.loose)
         {
             int added = 0;
             for (auto& np : ex->second)
@@ -2775,10 +2853,7 @@ static void MergeModAsm(const std::string& name, Step& step, Report* log)
     Print(log, "  merged %s from %s (against the game's copy from %s):\n", name.c_str(),
         modNames.empty() ? "no mod -- container sizes only" : modNames.c_str(), haveGame ? gameFrom.c_str() : "nowhere -- new file");
     for (const std::string& line : report) Print(log, "%s\n", line.c_str());
-    Hash loose = AnswerExists(name);
-    Note('Q', name, loose);
-    if (loose == HashOf("yes"))
-        Print(log, "  WARNING: a loose %s sits in the game folder and overrides every packfile, so this merged copy is ignored\n", name.c_str());
+    if (loose) Print(log, "    the game reads this copy instead of the loose %s\n", looseFile->second.c_str());
     Give(step, name, std::move(out));
 }
 
@@ -2806,6 +2881,20 @@ static void BuildMergedAsms(Report* log)
         EachGameContainer([&](const std::string& name, const std::string& str2, const std::string& file) {
             if (file.empty() && g_SyncStr2.count(str2)) asmNames.emplace(Lower(name), name);
         });
+    // loose asm files that hold one of them where the game's copy of that asm doesn't
+    for (auto& f : g_LooseGame)
+    {
+        AsmFile a;
+        std::string err;
+        if (!EndsWithI(f.first, ".asm_pc") || asmNames.count(f.first) || !ParseAsm(ReadWholeFile(g_GameDir + f.second), a, err)) continue;
+        for (auto& c : a.containers)
+            if (g_SyncStr2.count(ContainerStr2Name(c.name)))
+            {
+                std::string game = SpellingInGame(f.first);
+                asmNames.emplace(f.first, game.empty() ? FileNameOf("\\" + f.second) : game);
+                break;
+            }
+    }
     for (auto& m : g_MissingContainers) asmNames.emplace(m.first, m.first);
     for (auto& an : asmNames)
         Use(Memo("containers " + an.first, MissingHash({an.first.c_str()}), [&](Step& s, Report* l) { MergeModAsm(an.second, s, l); }), log);
@@ -3467,7 +3556,7 @@ static bool MergeAll(Report* log)
             continue;
         if (EndsWithI(name, ".str2_pc"))
         {
-            if (list.size() > 1 || PartialStr2(list, name)) step(MergeModStr2);
+            if (list.size() > 1 || g_LooseGame.count(kv.first) || PartialStr2(list, name)) step(MergeModStr2);
             continue;
         }
         if (EndsWithI(name, MEDIA_BANK) || EndsWithI(name, MEDIA_TABLE))
@@ -3491,12 +3580,27 @@ static bool MergeAll(Report* log)
                 name.c_str(), SourceLabels(list).c_str(), SourceLabel(list, 0).c_str());
     }
 
+    // Loose packages the merged ones have in them. The steps below build on those, but for the other loose ones they
+    // start from the game's copy: the game keeps reading the loose file then.
+    std::set<std::string> looseMerged;
+    for (auto& n : g_Results.str2) if (g_LooseGame.count(n)) looseMerged.insert(n);
+    auto dropHiding = [&] {
+        for (auto& f : g_LooseGame)
+            if (EndsWithI(f.first, ".str2_pc") && !looseMerged.count(f.first) && g_Results.Find(f.first))
+            {
+                Print(log, "  NOTE: the loose %s in the game folder is used, so changes of mods to files in it are missing\n", f.second.c_str());
+                g_Results.Remove(f.first);
+            }
+    };
+
     BuildEmbeddedTables(log);
     BuildInjectedFiles(log);
+    dropHiding();
     g_SyncStr2.clear();
     g_AskedPackages.clear();
     PlanMissingContainers(log);
     BuildCutsceneItems(log);
+    dropHiding();
     g_AskedPackages.clear();
     ListPackages(log);
     BuildMergedAsms(log);
@@ -3535,7 +3639,7 @@ static bool MergeAll(Report* log)
         modFiles.push_back(kv.first);
         if (EndsWithI(kv.first, "_veh.xtbl")) vehicles += kv.first + "\n";
     }
-    g_Names = {{"crushers", NeedStep("crushers", vehicles, [&](std::string& data, Report*) { data = ModCrushers(ModRead, modFiles); }, log)}};
+    g_Names = {{"crushers", NeedStep("crushers", vehicles, [&](std::string& data, Report*) { data = ModCrushers(EffectiveRead, modFiles); }, log)}};
     if (g_HaveAdjuster)
         for (auto& l : ModAddedNames(EffectiveRead, GameRead, NeedStep, modFiles, log)) g_Names.push_back(l);
     g_Needs = ComputeNeeds(EffectiveRead, NeedStep, modFiles, !g_HaveAdjuster, log);
@@ -3616,7 +3720,6 @@ static bool BuildMergedPackfile(Report* log)
 {
     std::vector<InPack> packs(g_ModPackfileCount);
     MergeInputs in = {&packs};
-    bool update = GetFileAttributesA((std::string(g_GameDir) + "update").c_str()) != INVALID_FILE_ATTRIBUTES;
     for (DWORD m = 0; m < g_ModPackfileCount; m++)
     {
         std::string err;
@@ -3632,9 +3735,10 @@ static bool BuildMergedPackfile(Report* log)
         {
             const std::string& name = packs[m].entries[i].name;
             in.owners[Lower(name)].push_back({m, i});
-            if (update && GetFileAttributesA((std::string(g_GameDir) + "update\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES)
-                Print(log, "  WARNING: update\\%s exists; loose files in update\\ override every packfile, so %s's copy is ignored\n",
-                    name.c_str(), g_ModPackfiles[m].baseName);
+            auto loose = g_LooseGame.find(Lower(name));
+            if (loose != g_LooseGame.end() && !EndsWithI(name, ".asm_pc") && !EndsWithI(name, ".str2_pc"))
+                Print(log, "  WARNING: a loose %s is in the game folder; loose files override every packfile, so %s's copy is ignored\n",
+                    loose->second.c_str(), g_ModPackfiles[m].baseName);
         }
     }
 
@@ -4139,6 +4243,54 @@ static const ExpectedBytes EXPECTED[] = {
     {0x00ddfad0, "add priority packfile",  8, {0x6A, 0xFF, 0x68, 0x68, 0xA3, 0xFD, 0x00, 0x64}},
 };
 
+// Loose .asm_pc and .str2_pc files the merged packfile has a copy of (the loose one is merged into it): the game must
+// read that copy.
+// FUN_00de4cf0(out, path, type) is its one check for a file on disk, made before it looks in the packfiles
+// (FUN_00dacf80); for these names it says "not there".
+static const DWORD ADDR_DISK_FILE_CHECK = 0x00de4cf0;
+static std::set<std::string> g_HiddenLoose;     // lower names; not changed once the hook is in
+static const ModPackfile* g_MergedPack = nullptr;
+
+static char __cdecl DiskFileCheck(void* out, const char* path, int type)
+{
+    if (path && g_MergedPack->mounted)
+    {
+        size_t n = strlen(path);
+        if (n > 8 && (_stricmp(path + n - 7, ".asm_pc") == 0 || _stricmp(path + n - 8, ".str2_pc") == 0))
+        {
+            const char* base = path + n;
+            while (base > path && base[-1] != '\\' && base[-1] != '/') base--;
+            if (g_HiddenLoose.count(Lower(base))) return 0;
+        }
+    }
+    return g_DiskFileHook.ccall<char>(out, path, type);
+}
+
+// Which ones follows from what is in the merged packfile, so nothing about it is kept in the cache.
+static void InstallLooseHook(FILE* log)
+{
+    for (DWORD i = 0; i < g_ModPackfileCount; i++)
+    {
+        if (!g_ModPackfiles[i].merged) continue;
+        VppPack pack;
+        std::string err;
+        if (!pack.Open(g_ModPackfiles[i].path, err)) return;
+        for (auto& e : pack.entries)
+            if ((EndsWithI(e.name, ".asm_pc") || EndsWithI(e.name, ".str2_pc")) && g_LooseGame.count(Lower(e.name))) g_HiddenLoose.insert(Lower(e.name));
+        g_MergedPack = &g_ModPackfiles[i];
+        break;
+    }
+    if (g_HiddenLoose.empty()) return;
+    static const BYTE start[] = {0x83, 0xEC, 0x24, 0x83, 0x7C, 0x24, 0x30, 0x00};
+    if (Matches(ADDR_DISK_FILE_CHECK, start, sizeof(start)) || *(BYTE*)(uintptr_t)ADDR_DISK_FILE_CHECK == 0xE9)   // E9: another mod's hook, chained
+        g_DiskFileHook = safetyhook::create_inline((void*)(uintptr_t)ADDR_DISK_FILE_CHECK, (void*)&DiskFileCheck);
+    if (!log) return;
+    for (auto& n : g_HiddenLoose)
+        if (g_DiskFileHook) fprintf(log, "  the loose %s is in the merged copy, which the game reads instead (hook at 0x%08X)\n", g_LooseGame[n].c_str(), ADDR_DISK_FILE_CHECK);
+        else fprintf(log, "  WARNING: the loose %s overrides every packfile, and the code to change that at 0x%08X isn't the expected one:"
+                          " packages that mods change can crash the game. Move the loose file away.\n", g_LooseGame[n].c_str(), ADDR_DISK_FILE_CHECK);
+}
+
 // read(addr, buf, len) -> true if all len bytes could be read
 template <class Reader>
 static bool CheckGameExe(FILE* log, Reader read)
@@ -4270,6 +4422,7 @@ static void Install(HMODULE hModule)
 
     g_ModPackfileHook = safetyhook::create_mid(ADDR_PF_FIRST_PHASE_CALL, ModPackfileMidHook);
     g_SoundbootHook = safetyhook::create_mid(ADDR_SOUNDBOOT_INDEXED, SoundbootMidHook);
+    InstallLooseHook(log);
     if (log)
     {
         if (g_HaveAdjuster)

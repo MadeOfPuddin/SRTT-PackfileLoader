@@ -23,13 +23,13 @@ static std::string Field(const std::string& x, const char* tag)
     return s == std::string::npos ? "" : v.substr(s, e - s + 1);
 }
 
-std::string ModCrushers(EffectiveReadFn modCopy, const std::vector<std::string>& modFiles)
+std::string ModCrushers(EffectiveReadFn read, const std::vector<std::string>& modFiles)
 {
     std::set<std::string> names;
     for (const std::string& file : modFiles)
     {
         std::string x, n = LowerOf(file);
-        if (n.size() <= 9 || n.compare(n.size() - 9, 9, "_veh.xtbl") != 0 || !modCopy(n, x)) continue;
+        if (n.size() <= 9 || n.compare(n.size() - 9, 9, "_veh.xtbl") != 0 || !read(n, x)) continue;
         std::string v = LowerOf(Field(x, "Chassis_Can_Crush"));
         if (v != "yes" && v != "true") continue;
         std::string name = LowerOf(Field(x, "Name"));

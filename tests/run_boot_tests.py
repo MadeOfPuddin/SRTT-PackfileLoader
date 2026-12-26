@@ -73,6 +73,159 @@ def files(mods):
     vpp_tool.write_pack(os.path.join(mods, 'c_files.vpp_pc'), [('srtt_sim_2.sim_pc', sim(b'2')), ('srtt_sim_3.sim_pc', sim(b'3'))])
 
 
+def crushing_car(mods):
+    """the first mod changes one value of a car, the car itself is in the second"""
+    def car(fields):
+        return f'<root><Table><Vehicle><Name>test_truck</Name>{fields}</Vehicle></Table></root>'.encode()
+    vpp_tool.write_pack(os.path.join(mods, 'a_change.vpp_pc'), [('test_truck_veh.xtbl', car('<Mass>2</Mass>'))])
+    vpp_tool.write_pack(os.path.join(mods, 'b_truck.vpp_pc'), [('test_truck_veh.xtbl', car('<Mass>1</Mass><Chassis_Can_Crush>Yes</Chassis_Can_Crush>'))])
+
+
+PLAYLIST, MUSIC_MENU = b'cell_playlist.vint_doc', b'cell_music_menu.vint_doc'
+
+
+def game_interface():
+    pack = os.path.join(GAME, 'packfiles', 'pc', 'cache', 'interface.vpp_pc')
+    names = ('vint_doc_containers.asm_pc', 'cell_playlist.str2_pc', 'cell_music_menu.str2_pc')
+    return {n: d for n, d in vpp_tool.read_pack(pack)[1] if n in names}
+
+
+def lua_entry(str2, name):
+    """where the size of a file is in the directory of a .str2_pc"""
+    count, directory = struct.unpack_from('<I', str2, 0x154)[0], struct.unpack_from('<I', str2, 0x15C)[0]
+    at = (0x800 + directory + 0x7FF) & ~0x7FF
+    for i in range(count):
+        n = at + struct.unpack_from('<I', str2, 0x800 + i * 24)[0]
+        if str2[n:str2.index(b'\0', n)] == name:
+            return 0x800 + i * 24 + 12
+
+
+def grown(str2, name, by):
+    """the package with another size for one file (only its directory is ever read here)"""
+    at = lua_entry(str2, name)
+    return str2[:at] + struct.pack('<I', struct.unpack_from('<I', str2, at)[0] + by) + str2[at + 4:]
+
+
+def resized(asm, container, str2, lua, by):
+    """the .asm_pc with the size of that file changed in one container"""
+    size = struct.unpack_from('<I', str2, lua_entry(str2, lua))[0]
+    start = asm.index(container)
+    end = asm.index(b'.vint_doc', asm.index(lua, start) + len(lua) + 200)
+    assert asm[start:end].count(struct.pack('<I', size)) == 2
+    return asm[:start] + asm[start:end].replace(struct.pack('<I', size), struct.pack('<I', size + by)) + asm[end:]
+
+
+def loose_files(loose_package):
+    """loose_package 'stale': both menus lie loose in the game folder, but the sizes in the loose .asm_pc are the game's.
+    Otherwise: a mod makes the Mixtape menu bigger; an older mod has put its own sizes for the station menu (and with
+    loose_package its own Mixtape menu) right into the game folder"""
+    def make(mods):
+        g, folder = game_interface(), os.path.dirname(mods)
+        asm, package = g['vint_doc_containers.asm_pc'], g['cell_playlist.str2_pc']
+        vpp_tool.write_pack(os.path.join(mods, 'a_menu.vpp_pc'), [('cell_playlist.str2_pc', grown(package, b'cell_playlist.lua', 100))])
+        if loose_package == 'stale':
+            with open(os.path.join(folder, 'cell_music_menu.str2_pc'), 'wb') as f:
+                f.write(grown(g['cell_music_menu.str2_pc'], b'cell_music_menu.lua', 3))
+        else:
+            asm = resized(asm, MUSIC_MENU, g['cell_music_menu.str2_pc'], b'cell_music_menu.lua', 3)
+        if loose_package == 'stale':
+            with open(os.path.join(folder, 'cell_playlist.str2_pc'), 'wb') as f:
+                f.write(grown(package, b'cell_playlist.lua', 7))
+        elif loose_package:
+            asm = resized(asm, PLAYLIST, package, b'cell_playlist.lua', 7)
+            with open(os.path.join(folder, 'cell_playlist.str2_pc'), 'wb') as f:
+                f.write(grown(package, b'cell_playlist.lua', 7))
+        with open(os.path.join(folder, 'vint_doc_containers.asm_pc'), 'wb') as f:
+            f.write(asm)
+    return make
+
+
+def with_loose(check, loose_package):
+    def both(info, game):
+        bad, name = check(info, game), 'vint_doc_containers.asm_pc'
+        g = game_interface()
+        merged = dict(vpp_tool.read_pack(info['merged'])[1]).get(name) if info['merged'] else None
+        # both changed the same file in it at the same place: the loose one stays in use
+        used = "nothing to merge, the loose cell_playlist.str2_pc's copy used as is" in info['log']
+        if used != bool(loose_package):
+            bad.append('line about the loose package: %s' % used)
+        if loose_package is True:   # the sizes in the loose file are right for the loose package: nothing to change
+            if merged is not None or info['now'].get('disk_hook'):
+                bad.append('the loose asm was replaced though it is right')
+            return bad
+        want = resized(resized(g[name], MUSIC_MENU, g['cell_music_menu.str2_pc'], b'cell_music_menu.lua', 3),
+                       PLAYLIST, g['cell_playlist.str2_pc'], b'cell_playlist.lua', 7 if loose_package else 100)
+        if merged != want:
+            bad.append('merged asm: %s' % ('missing' if merged is None else 'not the loose one with the new sizes of the mod'))
+        if not info['now'].get('disk_hook') or 'which the game reads instead' not in info['log']:
+            bad.append('the game would still read the loose asm')
+        return bad
+    return both
+
+
+def unpacked(str2):
+    count, directory = struct.unpack_from('<I', str2, 0x154)[0], struct.unpack_from('<I', str2, 0x15C)[0]
+    names = (0x800 + directory + 0x7FF) & ~0x7FF
+    data = (names + struct.unpack_from('<I', str2, 0x160)[0] + 0x7FF) & ~0x7FF
+    whole, out, at = zlib.decompressobj().decompress(str2[data:]), [], 0
+    for i in range(count):
+        n, _, _, size = struct.unpack_from('<4I', str2, 0x800 + i * 24)
+        out.append((str2[names + n:str2.index(b'\0', names + n)].decode(), whole[at:at + size]))
+        at += size
+    return out
+
+
+def packed_again(str2, files):
+    """the same package with other contents: one zlib stream, flushed after each file"""
+    count, directory = len(files), struct.unpack_from('<I', str2, 0x15C)[0]
+    names = (0x800 + directory + 0x7FF) & ~0x7FF
+    data = (names + struct.unpack_from('<I', str2, 0x160)[0] + 0x7FF) & ~0x7FF
+    head, z, body, at = bytearray(str2[:data]), zlib.compressobj(9), b'', 0
+    for i, (_, d) in enumerate(files):
+        piece = z.compress(d) + z.flush(zlib.Z_SYNC_FLUSH)
+        struct.pack_into('<3I', head, 0x800 + i * 24 + 8, at, len(d), len(piece))
+        body, at = body + piece, at + len(d)
+    struct.pack_into('<I', head, 0x164, at)
+    struct.pack_into('<I', head, 0x168, len(body))
+    struct.pack_into('<I', head, 0x158, data + len(body))
+    return bytes(head) + body
+
+
+def loose_and_mod(mods):
+    """a loose menu script with a line at the start, a mod's with one at the end"""
+    package = game_interface()['cell_music_menu.str2_pc']
+    def changed(change):
+        return packed_again(package, [(n, change(d) if n == 'cell_music_menu.lua' else d) for n, d in unpacked(package)])
+    vpp_tool.write_pack(os.path.join(mods, 'a_menu.vpp_pc'), [('cell_music_menu.str2_pc', changed(lambda d: d + b'\r\n-- from the mod\r\n'))])
+    with open(os.path.join(os.path.dirname(mods), 'cell_music_menu.str2_pc'), 'wb') as f:
+        f.write(changed(lambda d: b'-- loose\r\n' + d))
+
+
+def with_both(check):
+    def both(info, game):
+        bad = check(info, game)
+        merged = dict(vpp_tool.read_pack(info['merged'])[1]) if info['merged'] else {}
+        lua = dict(unpacked(merged['cell_music_menu.str2_pc']))['cell_music_menu.lua'] if 'cell_music_menu.str2_pc' in merged else b''
+        if not lua.startswith(b'-- loose') or b'-- from the mod' not in lua:
+            bad.append('the loose menu and the mod\'s are not merged')
+        if 'vint_doc_containers.asm_pc' not in merged:
+            bad.append('no sizes for the merged menu')
+        if not info['now'].get('disk_hook') or 'the loose cell_music_menu.str2_pc is in the merged copy' not in info['log']:
+            bad.append('the game would still read the loose menu')
+        return bad
+    return both
+
+
+def with_crusher(check):
+    def both(info, game):
+        bad = check(info, game)
+        log = open(os.path.join(info['dir'], 'LimitAdjuster.log'), errors='replace').read()
+        if '1 vehicle(s) crush cars like tanks (Chassis_Can_Crush): test_truck' not in log:
+            bad.append('the crushing car did not reach the adjuster')
+        return bad
+    return both
+
+
 def with_files(check, sims):
     def both(info, game):
         bad, out = check(info, game), open(os.path.join(info['dir'], 'boot_files.txt')).read()
@@ -309,6 +462,12 @@ def main():
             ('alone_514', count_mods(514), None, most_mods(alone([]), 512, ['m0512.vpp_pc', 'm0513.vpp_pc'])),
             ('adjuster_files', files, adjuster, with_files(with_adjuster, 'mod sims: 3 registered, 1 already existing, 1 failed, 0 without room')),
             ('alone_files', files, None, with_files(alone([]), 'mod sims: 2 registered, 1 already existing, 1 failed, 1 without room; registry 384/384')),
+            ('adjuster_crush', crushing_car, adjuster, with_crusher(with_adjuster)),
+            ('adjuster_loose', loose_files(False), adjuster, with_loose(with_adjuster, False)),
+            ('alone_loose', loose_files(False), None, with_loose(alone([]), False)),
+            ('adjuster_loose_menu', loose_files(True), adjuster, with_loose(with_adjuster, True)),
+            ('adjuster_loose_stale', loose_files('stale'), adjuster, with_loose(with_adjuster, 'stale')),
+            ('adjuster_loose_and_mod', loose_and_mod, adjuster, with_both(with_adjuster)),
             ('adjuster_packed', packed, adjuster, with_warnings(with_adjuster)),
             ('alone_packed', packed, None, with_warnings(alone([]))),
             ('alone_textures', big_textures, None, alone(['a_big.vpp_pc', 'c_over.vpp_pc'])),
@@ -319,6 +478,8 @@ def main():
             ('scripts_alone', small_mods, None, in_folders(alone([]), 'scripts'), 'scripts', '')]
     if len(sys.argv) > 4:
         jobs = [('alone_real', sys.argv[4], None, alone()), ('adjuster_real', sys.argv[4], adjuster, with_adjuster)] + jobs
+    if os.environ.get('ONLY'):              # some of them: ONLY=loose
+        jobs = [j for j in jobs if os.environ['ONLY'] in j[0]]
     if len(sys.argv) > 5:
         jobs.append(('old_adjuster', small_mods, os.path.abspath(sys.argv[5]), alone([])))
     with ThreadPoolExecutor(4) as ex:

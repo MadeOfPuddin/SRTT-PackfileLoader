@@ -68,8 +68,9 @@ making or editing one (see [MODDING.md](MODDING.md)).
 - **Tables, sound banks, texture packs and strings are merged** from all
   mods. If two mods set the same value differently, the first mod wins and
   the log says `CONFLICT` with the exact place.
-- Loose files in the game's `update\` folder override everything,
-  including mods. The log warns when that hides a mod's file.
+- Loose game files right in the game folder or in its `update\` folder
+  override everything, including mods. The log warns when that hides a mod's
+  file. Only loose `.asm_pc` and `.str2_pc` files are merged with the mods.
 
 The merged results are kept in the `mods_cache` folder. If no mod changed since
 the last start, they are used again. Otherwise only what the change affects is
@@ -152,7 +153,7 @@ Everything goes to `PackfileLoader.log` in the game folder:
 | `CONFLICT: ...` | Two mods changed the same thing. The named mod's version is used. To change that, see [Load order](#load-order). |
 | `nothing has changed since the merge of ...` | Not an error. The last merge is used again, and its report follows. |
 | `NOTE: <file>.str2_pc ...` | The loader can't tell what this new package is, so the game won't find it. For the mod's author: see MODDING.md. |
-| `WARNING: update\... exists` | A loose file in `update\` hides a mod's copy. |
+| `WARNING: a loose ... is in the game folder` | A loose file in the game folder or in `update\` hides a mod's copy. |
 | `... can't be merged ..., using <mod>'s copy` | That file isn't mergeable. The first mod's copy is used whole. |
 
 No log at all means the ASI loader didn't load the `.asi`. Check that

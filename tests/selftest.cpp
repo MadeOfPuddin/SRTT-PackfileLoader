@@ -805,9 +805,9 @@ int main(int argc, char** argv)
             if (t) CloseHandle(t);
         }
         auto read = [&](DWORD at, int n) { DWORD v = 0; ReadProcessMemory(pi.hProcess, (void*)(uintptr_t)at, &v, n, nullptr); return v; };
-        printf("files=%u packs=%u pool=%u gpu=%u gpu2=%u mount_hook=%d soundboot_hook=%d peg_hook=%d\n", read(0x005D075E, 4), read(0x005D0766, 4),
+        printf("files=%u packs=%u pool=%u gpu=%u gpu2=%u mount_hook=%d soundboot_hook=%d peg_hook=%d disk_hook=%d\n", read(0x005D075E, 4), read(0x005D0766, 4),
                read(0x005D0776, 4), read(0x005D5B24, 4), read(0x005D5BC1, 4), read(0x005D0904, 1) == 0xE9, read(0x0049510E, 1) == 0xE9,
-               read(0x005D0F4B, 4) != 0x005D6080 - 0x005D0F4F);
+               read(0x005D0F4B, 4) != 0x005D6080 - 0x005D0F4F, read(0x00DE4CF0, 1) == 0xE9);
         TerminateProcess(pi.hProcess, 0);
         WaitForSingleObject(pi.hProcess, 5000);
         CloseHandle(pi.hThread);

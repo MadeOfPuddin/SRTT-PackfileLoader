@@ -89,8 +89,8 @@ don't ship one with a mod, it would replace theirs. If your mod has to win over
 another one, say so in its description.
 
 `mods\asm` and `mods\strings` always come before all mods. Loose files in the
-game's `update\` folder beat everything, including mods. Avoid shipping files
-there.
+game folder or in its `update\` folder beat everything, including mods (only
+`.asm_pc` and `.str2_pc` files are merged). Avoid shipping files there.
 
 ## Tables (.xtbl)
 
@@ -413,8 +413,10 @@ the game read garbage. The loader takes care of that:
   new ones are added. A mod may ship an `.asm_pc` with only its own
   containers. Two mods changing one container differently: the
   higher-priority mod wins (`CONFLICT`).
-- A loose `.asm_pc` in the game folder overrides all packfiles. The log
-  warns when that hides a merged copy.
+- A loose `.asm_pc` in the game folder or in `update\` is merged like a mod's,
+  with the highest priority. The game then reads the merged copy instead of
+  the loose file. The same goes for a loose `.str2_pc` that a mod has too.
+  Other loose files still override all packfiles.
 
 ### Partial .str2_pc
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.1 (2026-12-26)
+
+- A vehicle marked with `<Chassis_Can_Crush>` keeps crushing cars when another
+  mod with a higher priority also changes that vehicle's `_veh.xtbl`.
+- Fixes a crash when an older mod has put its own `.asm_pc` file right into the
+  game folder, for example `vint_doc_containers.asm_pc`. The game then read
+  the sizes in that file for menus that mods in `mods\` change, and crashed
+  when such a menu opened. The loose file is now merged too, with the highest
+  priority, and the game reads the merged copy. The file itself isn't changed.
+- The same goes for menus (`.str2_pc`) that lie loose in the game folder with
+  sizes that don't fit them, which could freeze the game while it starts.
+- Menus and other packages (`.str2_pc`) that lie loose in the game folder are
+  merged with those of the mods in `mods\`, with the highest priority. Before,
+  the loose file hid the changes of all mods to the same package.
+- The log warns about every file of a mod that a loose file in the game folder
+  overrides, not only about those in `update\`.
+
 ## 1.0.0 (2026-12-25)
 
 First public release.
