@@ -332,6 +332,102 @@ def with_warnings(check):
     return both
 
 
+DLC_TABLE = 'dlc1_character_definitions.xtbl'     # in patch_compressed and in dlc1
+
+
+def two_patches(mods):
+    """a mod changes one menu; the game folder's two patch packfiles have different sizes for another one"""
+    package = game_interface()['cell_music_menu.str2_pc']
+    vpp_tool.write_pack(os.path.join(mods, 'a_menu.vpp_pc'), [('cell_music_menu.str2_pc', grown(package, b'cell_music_menu.lua', 3)),
+        (DLC_TABLE, b'<root><Table><Character_Definition><Name>from_the_mod</Name></Character_Definition></Table></root>')])
+
+
+def own_patches(cache):
+    """a small game folder: two packfiles of the game, and the two patch packfiles and dlc1 made here"""
+    g = game_interface()
+    asm, package = g['vint_doc_containers.asm_pc'], g['cell_playlist.str2_pc']
+    for f in ('interface.vpp_pc', 'misc_tables.vpp_pc'):
+        shutil.copyfile(os.path.join(GAME, 'packfiles', 'pc', 'cache', f), os.path.join(cache, f))
+    vpp_tool.write_pack(os.path.join(cache, 'dlc1.vpp_pc'), [
+        (DLC_TABLE, b'<root><Table><Character_Definition><Name>from_the_dlc</Name></Character_Definition></Table></root>')])
+    for name, by in (('patch_uncompressed.vpp_pc', 100), ('patch_compressed.vpp_pc', 7)):
+        vpp_tool.write_pack(os.path.join(cache, name), [('vint_doc_containers.asm_pc', resized(asm, PLAYLIST, package, b'cell_playlist.lua', by)),
+                                                        ('cell_playlist.str2_pc', grown(package, b'cell_playlist.lua', by))]
+                            + ([(DLC_TABLE, b'<root><Table><Character_Definition><Name>from_the_patch</Name></Character_Definition></Table></root>')]
+                               if by == 7 else []))
+
+
+def with_first_patch(check):
+    """patch_uncompressed is the one the game searches first, so its sizes must be kept"""
+    def both(info, game):
+        bad, name = check(info, game), 'vint_doc_containers.asm_pc'
+        g = game_interface()
+        merged = dict(vpp_tool.read_pack(info['merged'])[1]).get(name) if info['merged'] else None
+        if merged != resized(resized(g[name], MUSIC_MENU, g['cell_music_menu.str2_pc'], b'cell_music_menu.lua', 3),
+                             PLAYLIST, g['cell_playlist.str2_pc'], b'cell_playlist.lua', 100):
+            bad.append('merged asm: %s' % ('missing' if merged is None else 'not based on patch_uncompressed'))
+        table = dict(vpp_tool.read_pack(info['merged'])[1]).get(DLC_TABLE, b'') if info['merged'] else b''
+        if table.count(b'<Name>') != 2 or b'from_the_patch' not in table or b'from_the_mod' not in table:
+            bad.append('%s is not based on patch_compressed' % DLC_TABLE)
+        return bad
+    return both
+
+
+BIG_CHARACTERS = {b'npc_killbane_spacesuit': 0x300000, b'luchador_male_clifford_high': 7500000}     # what they get on top
+
+
+def with_more_gpu(asm, container, more):
+    """the .asm_pc with a bigger first file in one container -> it, and what the container then needs"""
+    at = asm.index(struct.pack('<H', len(container)) + container) + 2 + len(container)
+    count = struct.unpack_from('<H', asm, at + 3)[0]
+    at += 9
+    at += 2 + struct.unpack_from('<H', asm, at)[0]                      # name of its packfile
+    at += 4 + struct.unpack_from('<I', asm, at)[0] + 4                  # extra data, bytes to read
+    out, need, sizes = bytearray(asm), more + 0x80 * count, at
+    at += 8 * count
+    for i in range(count):
+        at += 2 + struct.unpack_from('<H', asm, at)[0] + 4
+        gpu = struct.unpack_from('<I', asm, at + 4)[0]
+        need += gpu
+        if i == 0:
+            struct.pack_into('<I', out, at + 4, gpu + more)
+            struct.pack_into('<I', out, sizes + 4, struct.unpack_from('<I', asm, sizes + 4)[0] + more)
+        at += 9
+    return bytes(out), need
+
+
+def changed_characters():
+    pack = os.path.join(GAME, 'packfiles', 'pc', 'cache', 'characters.vpp_pc')
+    asm, needs = dict(vpp_tool.read_pack(pack)[1])['character_containers.asm_pc'], []
+    for name, more in BIG_CHARACTERS.items():
+        asm, need = with_more_gpu(asm, name, more)
+        needs.append(need)
+    return asm, needs
+
+
+def big_characters(mods):
+    """a character and a close-up with much bigger textures (only their sizes are ever read here)"""
+    vpp_tool.write_pack(os.path.join(mods, 'a_characters.vpp_pc'), [('character_containers.asm_pc', changed_characters()[0])])
+
+
+def with_characters(check, adjuster):
+    def both(info, game):
+        bad = check(info, game)
+        log = open(os.path.join(info['dir'], 'LimitAdjuster.log'), errors='replace').read() if adjuster else ''
+        for name, need, room in zip(('character slot', 'character close-up'), changed_characters()[1], (0x200000, 0x280000)):
+            if '  content needs: %s %d\n' % (name, need) not in info['log'] and 'nothing has changed since' not in info['log']:
+                bad.append('%s: %d not counted' % (name, need))
+            if not adjuster:
+                if 'WARNING: %s: %d needed, the game has room for %d' % (name, need, room) not in info['log']:
+                    bad.append('%s: no warning without the adjuster' % name)
+                continue
+            m = re.search(r'auto: %s needs %d -> capacity %d -> (\d+)' % (name, need, room), log)
+            if not m or int(m[1]) < need:
+                bad.append('%s: the adjuster did not make the room' % name)
+        return bad
+    return both
+
+
 def in_folders(check, *plugin_dirs):
     """the plugins run from scripts / plugins: everything the loader writes still goes to the game folder"""
     def both(info, game):
@@ -355,7 +451,12 @@ def run(game, scratch, name, mods, adjuster, check, loader_dir='', adjuster_dir=
     os.makedirs(d)
     for p in filter(None, {loader_dir, adjuster_dir}):
         os.makedirs(os.path.join(d, p))
-    junction(links[0], os.path.join(game, 'packfiles'))
+    if mods is two_patches:
+        cache = os.path.join(d, 'packfiles', 'pc', 'cache')
+        os.makedirs(cache)
+        own_patches(cache)
+    else:
+        junction(links[0], os.path.join(game, 'packfiles'))
     if isinstance(mods, str):
         junction(links[1], os.path.abspath(mods))
     else:
@@ -452,7 +553,10 @@ def main():
     global GAME
     GAME = game = os.path.abspath(sys.argv[1])
     scratch, adjuster = (os.path.abspath(p) for p in sys.argv[2:4])
-    jobs = [('adjuster_small', small_mods, adjuster, with_adjuster),
+    jobs = [('adjuster_characters', big_characters, adjuster, with_characters(with_adjuster, True)),
+            ('alone_characters', big_characters, None, with_characters(alone([]), False)),
+            ('adjuster_two_patches', two_patches, adjuster, with_first_patch(with_adjuster)),
+            ('adjuster_small', small_mods, adjuster, with_adjuster),
             ('adjuster_many', many_files, adjuster, with_adjuster),
             ('alone_small', small_mods, None, alone([])),
             ('alone_many', many_files, None, alone(['d_many.vpp_pc', 'e_many.vpp_pc', 'f_many.vpp_pc'])),

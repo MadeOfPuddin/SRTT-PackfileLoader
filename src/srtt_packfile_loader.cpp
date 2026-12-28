@@ -172,7 +172,7 @@ static const FindPermanentFn FindPermanentPackfile = (FindPermanentFn)0x00ddea40
 typedef void (__cdecl* AddPriorityFn)(DWORD packfile, int list);
 static const AddPriorityFn AddPriorityPackfile = (AddPriorityFn)0x00ddfad0;
 
-#define LOADER_VERSION "1.0.1"
+#define LOADER_VERSION "1.0.2"
 static const DWORD VPP_MAGIC = 0x51890ACE;
 // The game's packfile list is allocated at boot (0x17C + 8 bytes each, FUN_00ddf180) and only as long as the
 // mods found need. A mounted packfile keeps no file open, so this is just the size of the arrays below.
@@ -1007,6 +1007,9 @@ static const std::map<std::string, std::vector<std::pair<int, int>>>& GameNameIn
     return index;
 }
 
+// The game searches patch_uncompressed, then patch_compressed (list 1) and only then the DLC and base packfiles. Mods that
+// replace both patch packfiles can have different copies in them, and patch_compressed has a newer copy of
+// dlc1_character_definitions.xtbl than dlc1.
 static const InPack* FindGameCopy(const std::string& name, int& index)
 {
     const std::vector<InPack>& packs = GamePacks();
@@ -1018,7 +1021,7 @@ static const InPack* FindGameCopy(const std::string& name, int& index)
     {
         const InPack& p = packs[loc.first];
         const char* base = strrchr(p.path.c_str(), '\\') + 1;
-        int rank = _strnicmp(base, "dlc", 3) == 0 ? 2 : _strnicmp(base, "patch_", 6) == 0 ? 1 : 0;
+        int rank = _stricmp(base, "patch_uncompressed.vpp_pc") == 0 ? 3 : _strnicmp(base, "patch_", 6) == 0 ? 2 : _strnicmp(base, "dlc", 3) == 0 ? 1 : 0;
         if (rank > bestRank) { best = &p; index = loc.second; bestRank = rank; }
     }
     return best;

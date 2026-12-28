@@ -229,6 +229,7 @@ static const struct { const char* name; DWORD limit; } GAME_LIMITS[] = {
     {"vehicle camera sets", 160}, {"vehicle camera views", 46}, {"vehicles", 132}, {"items_inventory", 110},
     {"characters", 468}, {"cheats", 200}, {"sound banks", 547}, {"main homies", 28}, {"Mixtape tracks", 145},
     {"radio cues", 925}, {"effects", 675}, {"explosions", 100}, {"vfx", 600}, {"vehicle slot", 0x200000},
+    {"character slot", 0x200000}, {"character close-up", 0x280000},
     {"item preload cpu", 0xA0000}, {"item preload gpu", 0xCC0000}, {"weapon close-up gpu", 0x190000},
     {"weapon close-up cpu", 0x4000}, {"spawn ranks", 55}, {"ai personalities", 20}, {"animations", 6500},
     {"animation triggers", 7500}, {"animation sounds", 1600}, {"Mixtape names", 0x1000}, {"image names", 0xC000},
@@ -635,6 +636,34 @@ NeedList ComputeNeeds(EffectiveReadFn read, NeedStepFn step, const std::vector<s
             }
         }
         if (most) Add("vehicle slot", most, log);
+    }
+    // characters (bytes, gpu): a container of type 7 (in the world) must fit one of the 25 "Character slots" {cpu 80 KB, gpu
+    // 2 MB}, one of type 8 (<name>_high) a close-up slot {cpu 38 KB, gpu 2.5 MB} (FUN_005D42D0). Only gpu, the textures and
+    // meshes, can be raised; the game's own use half of the cpu part.
+    {
+        DWORD most[2] = {0, 0};
+        const DWORD cpuRoom[2] = {0x14000, 0x9800};
+        const char* asms[] = {"character_containers.asm_pc", "dlc1_character_containers.asm_pc", "dlc2_character_containers.asm_pc",
+                              "dlc3_character_containers.asm_pc"};
+        for (const char* f : asms)
+        {
+            AsmFile a;
+            std::string err;
+            if (!read(f, t) || !ParseAsm(t, a, err)) continue;
+            for (auto& c : a.containers)
+            {
+                if (c.type != 7 && c.type != 8) continue;
+                const int kind = c.type - 7;
+                DWORD gpu = 0, cpu = 0;
+                for (auto& p : c.prims) { gpu += p.gpu + 0x80; cpu += p.cpu + 0x10; }
+                if (gpu > most[kind]) most[kind] = gpu;
+                if (cpu > cpuRoom[kind])
+                    Print(log, "  WARNING: character '%s': %u bytes of cpu data, the game has room for %u: it won't load\n",
+                          c.name.c_str(), cpu, cpuRoom[kind]);
+            }
+        }
+        if (most[0]) Add("character slot", most[0], log);
+        if (most[1]) Add("character close-up", most[1], log);
     }
     // item preload (bytes): allocator 7 holds every Permanent items_3d item's container of items_preload_containers.asm_pc
     // + the shared peg (FUN_008FA9D0; vanilla cpu 640 KB / gpu 12.75 MB, full = invisible weapons / no low-res textures).

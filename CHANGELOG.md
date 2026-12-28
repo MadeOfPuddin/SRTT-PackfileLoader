@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.2 (2026-12-28)
+
+- Counts how much memory the biggest character and the biggest character
+  close-up need. The SRTT Limit Adjuster 1.0.2 then makes enough room, so mods
+  can give characters bigger textures. Without it, the log warns about
+  characters that don't fit.
+- Fixes a hang while the game starts when another mod replaces both patch
+  packfiles with different menu sizes, for example the packfile version of the
+  Super Ethical Patch, together with a mod that changes a menu.
+- Mods that change `dlc1_character_definitions.xtbl` are merged into the version
+  from the game's last patch, not into the older one of the DLC.
+
 ## 1.0.1 (2026-12-26)
 
 - A vehicle marked with `<Chassis_Can_Crush>` keeps crushing cars when another

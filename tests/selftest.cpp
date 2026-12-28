@@ -142,7 +142,7 @@ int main(int argc, char** argv)
         FindClose(h);
         auto rank = [](const VppPack& p) {
             const char* b = strrchr(p.path.c_str(), '\\') + 1;
-            return _strnicmp(b, "dlc", 3) == 0 ? 2 : _strnicmp(b, "patch_", 6) == 0 ? 1 : 0;
+            return _stricmp(b, "patch_uncompressed.vpp_pc") == 0 ? 3 : _strnicmp(b, "patch_", 6) == 0 ? 2 : _strnicmp(b, "dlc", 3) == 0 ? 1 : 0;
         };
         std::map<std::string, std::pair<const VppPack*, int>> str2;
         for (auto& p : packs)
@@ -219,7 +219,7 @@ int main(int argc, char** argv)
         auto lower = [](std::string s) { for (char& c : s) c = (char)tolower((unsigned char)c); return s; };
         auto rank = [](const VppPack& p) {
             const char* b = strrchr(p.path.c_str(), '\\') + 1;
-            return _strnicmp(b, "dlc", 3) == 0 ? 2 : _strnicmp(b, "patch_", 6) == 0 ? 1 : 0;
+            return _stricmp(b, "patch_uncompressed.vpp_pc") == 0 ? 3 : _strnicmp(b, "patch_", 6) == 0 ? 2 : _strnicmp(b, "dlc", 3) == 0 ? 1 : 0;
         };
         std::map<std::string, std::pair<const VppPack*, int>> at;
         for (auto& p : packs)
